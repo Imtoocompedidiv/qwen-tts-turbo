@@ -1,45 +1,55 @@
-# Qwen3-TTS Ultra-Low Latency Server
+# Qwen TTS Turbo
 
-Real-time TTS streaming server built on [Qwen3-TTS-12Hz-1.7B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) with fused CUDA megakernels, prefix KV caching, and eager pipelined text encoding.
+A streaming server for [Qwen3-TTS 1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice). It sends the first playable audio 11 ms after receiving a sentence on an RTX 5090, and 16 ms after on an H100.
 
-## Performance
+The speed starts from a CUDA kernel written by others: [AlpinDale](https://github.com/AlpinDale/qwen_megakernel) fused a whole transformer into one persistent kernel, and [Jayanth Kumar Morem](https://github.com/jayanth-kumar-morem/qwen-megakernel-tts) adapted it to Qwen3-TTS. This repository fixes a deadlock in that kernel and builds the service around it: caches, streaming, supervision, deployment and load tests.
 
-| GPU | Server PCM | Server codec | Stress test | Config |
-|-----|-----------|-------------|-------------|--------|
-| **RTX 5090** (sm_120) | **11ms** p50 | **4ms** p50 | — | MK predictor, CUDA graph talker |
-| **H100 SXM** (sm_90) | **16ms** p50 | **5ms** p50 | **500/500**, 0 errors, +1MB drift | MK predictor, CUDA graph talker |
-| **A100 SXM** (sm_80) | ~25ms p50 | ~16ms p50 | — | CUDA graph only (auto-detected) |
+Listen: [French](samples/fr_vivian.wav) · [French, soft voice](samples/fr_serena_doux.wav) · [English](samples/en_dylan.wav) · [German](samples/de_vivian.wav) · [Spanish](samples/es_vivian.wav) · [Italian](samples/it_vivian.wav) · [Portuguese](samples/pt_vivian.wav)
 
-**Server TTFP** = time from request receipt to first audio chunk fully conditioned on real text, voice, language, and instruct. Text encoding (TTH) runs eagerly on a background CUDA stream, pipelined with KV restore, synced **before** first yield.
+## Measurements
 
-**Client TTFP** = server TTFP + network round-trip. Depends on datacenter distance to client (~60ms for EU-RO-1 from France, ~15ms estimated for EU-NL-1).
+Median time to first audio, taken in March 2026 on rented machines with `deploy/benchmark_ws.py` and `deploy/stress_test.py`. The clock starts when the server receives the request and stops when the first chunk leaves. The network comes on top: about 60 ms from France to the data centre used.
 
-### TTFP breakdown (measured)
+| GPU | 16-bit PCM | Raw codec tokens | Load test |
+|---|---|---|---|
+| RTX 5090 | 11 ms | 4 ms | |
+| H100 SXM | 16 ms | 5 ms | 500 requests, no error, 1 MB of memory drift |
+| A100 SXM | about 25 ms | about 16 ms | |
 
-```
-RTX 5090:
-  Server codec (4ms):  [TTH overlap] [sample 0.3ms] [MK predictor 3ms]
-  Server PCM (11ms):   [above] + [vocoder ~7ms]
+The text is always encoded before the first chunk leaves. Skipping that step gives a better figure and a first frame that ignores the sentence, so the server never does it. The time does not grow with the text: it stays constant from 1 to 45 words.
 
-H100 SXM:
-  Server codec (5ms):  [TTH overlap] [sample 0.3ms] [MK predictor 4ms]
-  Server PCM (16ms):   [above] + [vocoder ~11ms]
-```
+On an RTX 5090, those 11 ms split into 0.3 ms to sample the first token, 3 ms for the predictor and about 7 ms for the vocoder.
 
-Predictor megakernel active (5-layer, 15 codebook steps). Talker uses CUDA graph (talker megakernel deadlocks on datacenter GPUs; disabled for stability). TTH runs eagerly on background CUDA stream, synced before first yield.
+## The deadlock
 
-> **GPU auto-detection:** The server detects sm_arch at startup. Below sm_90 (A100, etc.), megakernels are auto-disabled with CUDA graph fallback. Warmup includes a 30s deadlock watchdog. Runtime frame timeout (10s) auto-disables megakernels after 3 failures. External liveness probe in start.sh kills hung processes.
+Qwen3-TTS produces 16 codebook tokens per frame. A small five-layer transformer, the predictor, computes 15 of them one after the other, 12.5 times per second of speech. Launched the usual way, that is about 70 CUDA kernels per step. The fused kernel stays on the GPU for all 15 steps, and its blocks wait for each other at a barrier in device memory.
 
-| Feature | Details |
-|---------|---------|
-| Voices | 6 (Vivian, Serena, Dylan, Eric, Ryan, Aiden) |
-| Languages | 10 (French, English, Chinese, Japanese, Korean, German, Russian, Portuguese, Spanish, Italian) |
-| Tones | 8 built-in presets + **any custom free-text instruct** (built async on first use, cached) |
-| Pre-cached combos | **480** (6 voices x 10 languages x 8 tones), zero-cost switching |
-| Voice cloning | Via lazy-loaded Base model, cached after first call |
-| TTFP stability | Constant 1→45 words. H100: srv 5.0ms p50, CV=6.2%, drift +0.0ms over 500 req |
+Under load, the kernel sometimes never returned. Block 0 reset the barrier at the start of each launch, but nothing stopped the other blocks from reading it first. They could see the value left by the previous launch, take the barrier as already open and walk through it. The remaining blocks then waited for ever.
 
-## Architecture
+The fix is in [`csrc/kernel.cu`](csrc/kernel.cu):
+
+- the host clears the four synchronisation words with `cudaMemsetAsync`, on the same stream, before each launch;
+- the resets inside the kernel use `atomicExch` followed by an acquire-release fence;
+- the spin loops sleep 32 ns after 64 turns, which leaves the memory bus to the blocks still working.
+
+The larger kernel, which runs the 28-layer talker, still deadlocks on data-centre GPUs. It is kept in [`csrc/kernel_talker.cu`](csrc/kernel_talker.cu) and switched off. The talker uses CUDA graphs instead.
+
+A service cannot rest on a kernel that may hang, so three guards stand behind the fix.
+
+| Guard | What it does | Delay |
+|---|---|---|
+| Frame timeout | Abandons a frame that does not come. After three failures, the fused kernel is switched off and CUDA graphs take over | 10 s |
+| Watchdog thread | Ends the process when no frame has come out | 15 s |
+| `start.sh` | Asks `/health`, then kills and restarts the server | 30 s |
+
+## The rest of the time
+
+- **Voices ready in advance.** The attention cache is computed at start-up for 480 combinations of 6 voices, 10 languages and 8 tones, which saves about 50 ms per request. A tone written in free text is prepared in the background at its first use, then kept.
+- **Text encoded alongside.** The encoding runs on its own CUDA stream while the attention cache is restored and the first token sampled. The two are joined before the first chunk leaves.
+- **Warm vocoder.** The first decoding costs about 10 ms more than the next ones, so it happens at start-up.
+- **Start-up.** Downloading the model and compiling the kernels run in parallel. On a first start, 12 combinations are prepared instead of 480, and the server answers after about 20 s.
+
+## Path of a request
 
 ```
 Request → [input validation] → [TTFP timer start]
@@ -52,26 +62,6 @@ Request → [input validation] → [TTFP timer start]
       [speech_tokenizer.decode] → yield first PCM chunk
   → [async frame loop with run_in_executor + wait_for timeout]
 ```
-
-### Megakernel predictor
-
-Replaces ~70 CUDA kernel launches per predict step with **one persistent kernel**. 5-layer transformer (HIDDEN=1024), 15 sequential steps for 15 codebook tokens (groups 1-15; group 0 comes from the talker). Pre-projected codec embeddings eliminate 14/15 projection ops. Host-side barrier reset (`cudaMemsetAsync`) before each launch prevents stale `barrier_sense` race.
-
-### Three-layer deadlock defense
-
-| Layer | Mechanism | Detects in |
-|-------|-----------|-----------|
-| Async timeout | `asyncio.wait_for(run_in_executor(next(gen)), 10s)` | <10s |
-| Watchdog thread | Monitors `last_frame_time`, calls `os._exit(1)` | <15s |
-| Liveness probe | start.sh pings `/health`, `kill -9` after 30s | <30s |
-
-### Other optimizations
-
-- **Prefix KV cache**: 480 voice/language/tone combos pre-computed at startup, skips ~50ms prefill per request. Custom instruct strings trigger an async background build on a dedicated CUDA stream (zero TTFP penalty, cached after first request).
-- **Eager pipelined text encoding**: `_compute_tth()` runs on a background CUDA stream **before** the first yield, overlapping with KV restore and first token sampling. Synced before first frame to guarantee text-conditioned output. LRU-cached (200 entries).
-- **Fast cold start**: Single-process setup merges pre-flight, model download, and kernel compile (parallel threads). FAST_START mode caches 12 combos instead of 480 on first boot (~20s server load vs ~90s). Missing combos built on-the-fly on first request.
-- **Vocoder warmup**: Speech tokenizer decode warmed with varied tokens at startup (cold penalty ~10ms).
-- **Codec raw mode**: 32 bytes per frame for client-side decode scenarios (4ms server TTFP).
 
 ## Quick start
 
@@ -152,31 +142,26 @@ For codec raw mode, add `"codec": true` to the request.
 
 ## Files
 
-| File | Description |
-|------|-------------|
-| `deploy/runpod_server.py` | FastAPI + WebSocket handler |
-| `deploy/server/engine.py` | `TTSEngine`: model, megakernels, caches, generation |
-| `deploy/server/monitoring.py` | `ServerMonitor`: metrics, watchdog, auto-fallback |
-| `deploy/launch.py` | One-click RunPod deployment (GPU priority: RTX 5090 > H100 PCIe > H100 SXM > H200 > B200) |
-| `deploy/start.sh` | Supervised startup: pre-flight, restart loop, liveness probe, git pull on restart |
-| `deploy/benchmark_ws.py` | TTFP benchmark (PCM + codec raw + multi-tone) |
-| `deploy/robust_client.py` | Production client with hedging + local cache |
-| `deploy/stress_test.py` | Stability + memory drift test |
-| `deploy/generate_samples.py` | Generate audio samples via running server |
-| `csrc/kernel.cu` | **Predictor megakernel** — fused 5-layer transformer |
-| `csrc/kernel_talker.cu` | **Talker megakernel** — fused 28-layer transformer (disabled in prod, deadlocks on datacenter GPUs) |
-| `csrc/torch_bindings.cpp` | PyTorch C++ bindings for CUDA kernels |
-| `deploy/industrial/` | Build scripts, weight loading, INT8 patch |
+| Path | Role |
+|---|---|
+| `deploy/runpod_server.py` | HTTP and WebSocket interface |
+| `deploy/server/engine.py` | model, kernels, caches and generation |
+| `deploy/server/monitoring.py` | metrics, watchdog and fallback |
+| `deploy/start.sh` | supervised start, restarts |
+| `deploy/launch.py` | rents a RunPod machine and deploys to it |
+| `deploy/benchmark_ws.py`, `deploy/stress_test.py` | the measurements above |
+| `deploy/robust_client.py` | client that sends a second request when the first is slow, and keeps a local cache |
+| `csrc/` | CUDA kernels and their PyTorch bindings |
+| `deploy/industrial/` | builds of the kernels, weight loading, INT8 patch |
 
 ## Requirements
 
-**Client**: Python 3.10+, `websockets>=13.0`
+The client needs Python 3.10 and `websockets`. The server is deployed on the image `runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04` and installs the rest itself. The fused kernel needs an RTX 5090, H100, H200 or B200. Older cards, from the A100 to the RTX 4090, use CUDA graphs without any setting.
 
-**Server** (auto-installed on RunPod):
-- Docker image: `runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04`
-- `faster-qwen3-tts`, `qwen-tts`, `soundfile`, `ninja`, `websockets`
-- GPU: RTX 5090 (sm_120, best value), H100/H200/B200 (sm_90+, megakernel), A100 (sm_80, CUDA graph fallback), RTX 4090/L40S (sm_89, CUDA graph)
+## Credits
 
-## License
+- [Qwen3-TTS](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice), the model, by the Qwen team.
+- [qwen_megakernel](https://github.com/AlpinDale/qwen_megakernel) by AlpinDale, the fused kernel, itself based on [MegaQwen](https://github.com/Infatoshi/MegaQwen) by Elliot Arledge.
+- [qwen-megakernel-tts](https://github.com/jayanth-kumar-morem/qwen-megakernel-tts) by Jayanth Kumar Morem, the adaptation to Qwen3-TTS. `csrc/kernel.cu`, `csrc/torch_bindings.cpp` and `deploy/industrial/model_tts.py` come from it, and `csrc/kernel_talker.cu` is derived from it.
 
-MIT
+MIT licence. The copyright notices of the original authors are in [LICENSE](LICENSE).
